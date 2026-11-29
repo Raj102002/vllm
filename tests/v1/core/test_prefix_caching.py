@@ -2604,7 +2604,12 @@ def test_prefill(hash_fn):
 
 
 @pytest.mark.parametrize("hash_fn", [sha256, sha256_cbor])
-def test_prefix_cache_separates_same_lora_path_different_cache_key(hash_fn):
+@pytest.mark.parametrize("other_cache_key", [None, "other-load-1"])
+@pytest.mark.skip_global_cleanup
+def test_prefix_cache_separates_same_lora_path_different_cache_key(
+    hash_fn, other_cache_key
+):
+    """A revision change isolates one adapter without flushing another's prefix."""
     block_size = 16
     manager = make_kv_cache_manager(
         make_kv_cache_config(block_size, 11),
@@ -2624,6 +2629,12 @@ def test_prefix_cache_separates_same_lora_path_different_cache_key(hash_fn):
         lora_int_id=1,
         lora_path="/path/to/lora",
         lora_cache_key="load-2",
+    )
+    other_lora = LoRARequest(
+        lora_name="other-tenant",
+        lora_int_id=2,
+        lora_path="/path/to/other-lora",
+        lora_cache_key=other_cache_key,
     )
 
     req_1 = make_request(
@@ -2645,12 +2656,45 @@ def test_prefix_cache_separates_same_lora_path_different_cache_key(hash_fn):
     assert computed_blocks.get_block_ids() == ([1, 2, 3],)
     assert num_computed_tokens == 3 * block_size
 
+    other_req = make_request(
+        "other", token_ids, block_size, hash_fn, lora_request=other_lora
+    )
+    other_blocks = manager.allocate_slots(other_req, len(token_ids))
+    assert other_blocks is not None
+    other_block_ids = tuple(
+        group[: len(token_ids) // block_size] for group in other_blocks.get_block_ids()
+    )
+    manager.free(other_req)
+
     req_2 = make_request(
         "load_2", token_ids, block_size, hash_fn, lora_request=lora_load_2
     )
     computed_blocks, num_computed_tokens, _ = manager.get_computed_blocks(req_2)
     assert computed_blocks.get_block_ids(allow_none=True) is None
     assert num_computed_tokens == 0
+
+    blocks = manager.allocate_slots(
+        req_2, len(token_ids), num_computed_tokens, computed_blocks
+    )
+    assert blocks is not None
+    updated_block_ids = tuple(
+        group[: len(token_ids) // block_size] for group in blocks.get_block_ids()
+    )
+    manager.free(req_2)
+
+    req_2_replay = make_request(
+        "load_2_replay", token_ids, block_size, hash_fn, lora_request=lora_load_2
+    )
+    computed_blocks, num_computed_tokens, _ = manager.get_computed_blocks(req_2_replay)
+    assert computed_blocks.get_block_ids() == updated_block_ids
+    assert num_computed_tokens == 3 * block_size
+
+    other_replay = make_request(
+        "other_replay", token_ids, block_size, hash_fn, lora_request=other_lora
+    )
+    computed_blocks, num_computed_tokens, _ = manager.get_computed_blocks(other_replay)
+    assert computed_blocks.get_block_ids() == other_block_ids
+    assert num_computed_tokens == 3 * block_size
 
 
 def test_extend_cached_prefix():
